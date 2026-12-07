@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/material.dart';
@@ -20,6 +21,64 @@ const accent = Color(0xFF287D78);
 
 /// 有道发音类型：2 = 美音，1 = 英音
 const youdaoVoiceType = 2;
+
+/// 是否自动朗读：出题时读一遍，判题后（无论对错）再读一遍
+const autoSpeakOnPrepare = true;
+const autoSpeakOnSubmit = true;
+
+/// 是否播放答题音效：答对是上扬的“叮咚”，答错是低沉的“嘟”
+const soundEffects = true;
+
+/// 用代码直接合成简单音效（16 位单声道 WAV），不需要额外的音频文件
+Uint8List buildToneWav(
+  List<List<double>> notes, {
+  double volume = 0.5,
+  bool rough = false,
+}) {
+  const sampleRate = 22050;
+  final samples = <int>[];
+
+  for (final n in notes) {
+    final freq = n[0];
+    final dur = n[1];
+    final count = (sampleRate * dur).round();
+    for (var i = 0; i < count; i++) {
+      final t = i / sampleRate;
+      final attack = min(1.0, i / (sampleRate * 0.01));
+      final release = min(1.0, (count - i) / (sampleRate * 0.04));
+      final env = attack * release * (rough ? 1.0 : (1 - 0.5 * i / count));
+      final sine = sin(2 * pi * freq * t);
+      final v = rough ? 0.5 * sine + 0.3 * (sine >= 0 ? 1.0 : -1.0) : sine;
+      samples.add((v * env * volume * 32767).round().clamp(-32768, 32767));
+    }
+  }
+
+  final dataLen = samples.length * 2;
+  final bd = ByteData(44 + dataLen);
+  void writeStr(int offset, String str) {
+    for (var i = 0; i < str.length; i++) {
+      bd.setUint8(offset + i, str.codeUnitAt(i));
+    }
+  }
+
+  writeStr(0, 'RIFF');
+  bd.setUint32(4, 36 + dataLen, Endian.little);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  bd.setUint32(16, 16, Endian.little);
+  bd.setUint16(20, 1, Endian.little); // PCM
+  bd.setUint16(22, 1, Endian.little); // 单声道
+  bd.setUint32(24, sampleRate, Endian.little);
+  bd.setUint32(28, sampleRate * 2, Endian.little);
+  bd.setUint16(32, 2, Endian.little);
+  bd.setUint16(34, 16, Endian.little);
+  writeStr(36, 'data');
+  bd.setUint32(40, dataLen, Endian.little);
+  for (var i = 0; i < samples.length; i++) {
+    bd.setInt16(44 + i * 2, samples[i], Endian.little);
+  }
+  return bd.buffer.asUint8List();
+}
 
 // ============================== 数据模型 ==============================
 
@@ -645,6 +704,22 @@ class _QuizPageState extends State<QuizPage> {
   bool _handlingInput = false;
   final FlutterTts _tts = FlutterTts();
   final AudioPlayer _player = AudioPlayer();
+  final AudioPlayer _sfxPlayer = AudioPlayer();
+
+  // 答对：C5 → E5 → G5 上扬；答错：两声低沉的“嘟”
+  late final Uint8List _okWav =
+      buildToneWav([[523.25, 0.12], [659.25, 0.12], [783.99, 0.22]]);
+  late final Uint8List _badWav =
+      buildToneWav([[220.0, 0.18], [164.81, 0.30]], rough: true, volume: 0.45);
+
+  Future<void> _playSfx(bool ok) async {
+    try {
+      await _sfxPlayer.stop();
+      await _sfxPlayer.play(BytesSource(ok ? _okWav : _badWav));
+    } catch (e) {
+      debugPrint('音效播放失败：$e');
+    }
+  }
 
   Future<void> _initTts() async {
     try {
@@ -722,6 +797,9 @@ class _QuizPageState extends State<QuizPage> {
       if (!mounted || hidden.isEmpty) return;
       _focusNodes[hidden.first]?.requestFocus();
     });
+
+    // 出题时先读一遍
+    if (autoSpeakOnPrepare) _speak();
   }
 
   /// 延迟到下一帧再切换焦点，避免在 onChanged 回调内直接 requestFocus 导致跳转失效
@@ -867,6 +945,15 @@ class _QuizPageState extends State<QuizPage> {
 
     setState(() => checked = true);
     widget.onChanged();
+
+    // 先播音效，再（无论对错）读一遍单词
+    if (soundEffects) _playSfx(correct);
+    if (autoSpeakOnSubmit) {
+      final idx = index;
+      Future.delayed(Duration(milliseconds: soundEffects ? 550 : 0), () {
+        if (mounted && index == idx) _speak();
+      });
+    }
   }
 
   void _next() {
@@ -1055,6 +1142,7 @@ class _QuizPageState extends State<QuizPage> {
     _disposeInputs();
     _tts.stop();
     _player.dispose();
+    _sfxPlayer.dispose();
     super.dispose();
   }
 
