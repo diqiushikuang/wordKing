@@ -1,9 +1,13 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math';
 
+import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_tts/flutter_tts.dart';
+import 'package:http/http.dart' as http;
+import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() async {
@@ -13,6 +17,9 @@ void main() async {
 
 const ink = Color(0xFF243447);
 const accent = Color(0xFF287D78);
+
+/// 有道发音类型：2 = 美音，1 = 英音
+const youdaoVoiceType = 2;
 
 // ============================== 数据模型 ==============================
 
@@ -637,6 +644,7 @@ class _QuizPageState extends State<QuizPage> {
 
   bool _handlingInput = false;
   final FlutterTts _tts = FlutterTts();
+  final AudioPlayer _player = AudioPlayer();
 
   Future<void> _initTts() async {
     try {
@@ -890,16 +898,58 @@ class _QuizPageState extends State<QuizPage> {
     }
   }
 
+  /// 取单词音频：先看本地缓存，没有就从有道下载并缓存；失败返回 null
+  Future<File?> _wordAudioFile(String word) async {
+    try {
+      final dir = await getApplicationSupportDirectory();
+      final voiceDir = Directory('${dir.path}/voice$youdaoVoiceType');
+      if (!await voiceDir.exists()) await voiceDir.create(recursive: true);
+
+      final safeName = word
+          .toLowerCase()
+          .replaceAll(RegExp(r'[^a-z0-9]+'), '_')
+          .replaceAll(RegExp(r'^_+|_+$'), '');
+      final file = File(
+        '${voiceDir.path}/${safeName.isEmpty ? 'w' : safeName}_${word.hashCode.toUnsigned(32)}.mp3',
+      );
+      if (await file.exists() && await file.length() > 200) return file;
+
+      final url = Uri.parse(
+        'https://dict.youdao.com/dictvoice?audio=${Uri.encodeQueryComponent(word)}&type=$youdaoVoiceType',
+      );
+      final resp = await http.get(url).timeout(const Duration(seconds: 8));
+      if (resp.statusCode != 200 || resp.bodyBytes.length < 200) return null;
+
+      await file.writeAsBytes(resp.bodyBytes, flush: true);
+      return file;
+    } catch (e) {
+      debugPrint('获取单词音频失败：$e');
+      return null;
+    }
+  }
+
   Future<void> _speak() async {
+    final word = current.word;
     try {
       await _tts.stop();
+      await _player.stop();
+
+      final file = await _wordAudioFile(word);
+      if (!mounted || word != current.word) return;
+
+      if (file != null) {
+        await _player.play(DeviceFileSource(file.path));
+        return;
+      }
+
+      // 联网取音频失败：退回系统朗读
       await _tts.setLanguage('en-US');
-      await _tts.speak(current.word);
+      await _tts.speak(word);
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('无法播放发音，请检查手机是否安装并启用英文语音引擎。'),
+          content: Text('无法播放发音，请检查网络，或手机是否启用了英文语音引擎。'),
         ),
       );
     }
@@ -1004,6 +1054,7 @@ class _QuizPageState extends State<QuizPage> {
   void dispose() {
     _disposeInputs();
     _tts.stop();
+    _player.dispose();
     super.dispose();
   }
 
