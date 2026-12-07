@@ -48,6 +48,16 @@ jobs:
             echo "Android platform files already exist."
           fi
 
+      - name: Add INTERNET permission to AndroidManifest
+        run: |
+          MANIFEST=android/app/src/main/AndroidManifest.xml
+          if ! grep -q "android.permission.INTERNET" "$MANIFEST"; then
+            sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET"/>\n    <application#' "$MANIFEST"
+            echo "INTERNET permission added."
+          else
+            echo "INTERNET permission already present."
+          fi
+
       - name: Get Flutter dependencies
         run: flutter pub get
 
