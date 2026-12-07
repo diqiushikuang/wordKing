@@ -1,3 +1,4 @@
+
 name: Build Android APK
 
 on:
@@ -32,14 +33,14 @@ jobs:
 
       - name: Check Flutter project files
         run: |
-          test -f pubspec.yaml || { echo "ERROR: pubspec.yaml not found in repository root."; exit 1; }
-          test -f lib/main.dart || { echo "ERROR: lib/main.dart not found in repository root."; exit 1; }
+          test -f pubspec.yaml || { echo "ERROR: pubspec.yaml not found."; exit 1; }
+          test -f lib/main.dart || { echo "ERROR: lib/main.dart not found."; exit 1; }
           echo "Project files found."
 
       - name: Generate Android platform files if missing
         run: |
           if [ ! -f android/app/build.gradle ] && [ ! -f android/app/build.gradle.kts ]; then
-            echo "Android platform files are missing. Generating them in a temporary Flutter project."
+            echo "Android platform files are missing. Generating them."
             flutter create --platforms=android --org com.example --project-name word_king temp_project
             cp -r temp_project/android ./android
             rm -rf temp_project
@@ -51,8 +52,7 @@ jobs:
         run: flutter pub get
 
       - name: Analyze Dart code
-        run: flutter analyze
---no-fatal-infos --no-fatal-warnings
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
 
       - name: Build release APK
         run: flutter build apk --release
