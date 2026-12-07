@@ -1,9 +1,11 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:audioplayers/audioplayers.dart';
+import 'package:flutter/foundation.dart' show compute;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_tts/flutter_tts.dart';
@@ -13,6 +15,14 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // 背景音乐、单词发音、音效分别由不同播放器播放，设为“混音”，互相不会打断
+  try {
+    await AudioPlayer.global.setAudioContext(
+      AudioContextConfig(focus: AudioContextConfigFocus.mixWithOthers).build(),
+    );
+  } catch (e) {
+    debugPrint('音频模式设置失败：$e');
+  }
   runApp(const WenquxingApp());
 }
 
@@ -28,6 +38,16 @@ const autoSpeakOnSubmit = true;
 
 /// 是否播放答题音效：答对是上扬的“叮咚”，答错是低沉的“嘟”
 const soundEffects = true;
+
+/// 背景音乐音量（0~1），以及读单词、播音效时临时压低到的音量
+const bgmVolume = 0.25;
+const bgmDuckVolume = 0.08;
+
+/// 音效风格：'fun' = 掌声 / 故障音，'simple' = 简单的叮咚 / 嘟
+const sfxStyle = 'fun';
+
+/// 音效播放后，再等多久开始读单词（毫秒）
+const sfxGapMs = sfxStyle == 'fun' ? 800 : 550;
 
 /// 用代码直接合成简单音效（16 位单声道 WAV），不需要额外的音频文件
 Uint8List buildToneWav(
@@ -49,10 +69,16 @@ Uint8List buildToneWav(
       final env = attack * release * (rough ? 1.0 : (1 - 0.5 * i / count));
       final sine = sin(2 * pi * freq * t);
       final v = rough ? 0.5 * sine + 0.3 * (sine >= 0 ? 1.0 : -1.0) : sine;
-      samples.add((v * env * volume * 32767).round().clamp(-32768, 32767));
+      samples.add(_toPcm(v * env * volume));
     }
   }
 
+  return _pcmToWav(samples);
+}
+
+/// 把 16 位单声道采样打包成 WAV 字节
+Uint8List _pcmToWav(List<int> samples) {
+  const sampleRate = 22050;
   final dataLen = samples.length * 2;
   final bd = ByteData(44 + dataLen);
   void writeStr(int offset, String str) {
@@ -78,6 +104,252 @@ Uint8List buildToneWav(
     bd.setInt16(44 + i * 2, samples[i], Endian.little);
   }
   return bd.buffer.asUint8List();
+}
+
+int _toPcm(double v) => (v * 32767).round().clamp(-32768, 32767).toInt();
+
+/// 往缓冲区里叠加一个带衰减的音（用来给掌声加一声“叮”）
+void _addTone(List<double> buf, double startSec, double freq, double dur,
+    double vol) {
+  const sr = 22050;
+  final start = (startSec * sr).round();
+  final count = (dur * sr).round();
+  for (var i = 0; i < count && start + i < buf.length; i++) {
+    final t = i / sr;
+    final env = min(1.0, i / (sr * 0.01)) * exp(-4 * t / dur);
+    buf[start + i] += sin(2 * pi * freq * t) * env * vol;
+  }
+}
+
+/// 合成掌声：大量随机的短噪声“拍击”，先密后疏，开头带一声清脆的“叮”
+Uint8List buildApplauseWav({double volume = 0.7}) {
+  const sr = 22050;
+  const dur = 1.3;
+  final n = (sr * dur).round();
+  final buf = List<double>.filled(n, 0.0);
+  final rng = Random(7);
+
+  var placed = 0;
+  while (placed < 120) {
+    final t = rng.nextDouble() * (dur - 0.03);
+    final env = t < 0.12 ? t / 0.12 : max(0.0, (dur - t) / (dur - 0.12));
+    if (rng.nextDouble() > env) continue;
+    placed++;
+    final start = (t * sr).round();
+    final len = (0.014 * sr).round();
+    final amp = 0.3 + 0.7 * rng.nextDouble();
+    for (var j = 0; j < len && start + j < n; j++) {
+      buf[start + j] += amp * (rng.nextDouble() * 2 - 1) * exp(-5.0 * j / len);
+    }
+  }
+
+  // 简单高通，让拍击声更清脆
+  var prev = 0.0;
+  for (var i = 0; i < n; i++) {
+    final x = buf[i];
+    buf[i] = x - 0.6 * prev;
+    prev = x;
+  }
+
+  var peak = 0.0;
+  for (final v in buf) {
+    peak = max(peak, v.abs());
+  }
+  final scale = peak > 0 ? 0.8 / peak : 1.0;
+  for (var i = 0; i < n; i++) {
+    buf[i] *= scale;
+  }
+
+  _addTone(buf, 0.0, 880.0, 0.25, 0.35);
+  _addTone(buf, 0.0, 1318.5, 0.25, 0.2);
+
+  return _pcmToWav(buf.map((v) => _toPcm(v * volume)).toList());
+}
+
+/// 合成故障音：随机方波、噪声碎片和卡顿重复，最后接一段“掉电”下滑音
+Uint8List buildGlitchWav({double volume = 0.45}) {
+  const sr = 22050;
+  final rng = Random(3);
+  final out = <double>[];
+  var last = <double>[];
+
+  while (out.length < sr * 0.55) {
+    final len = (sr * (0.02 + rng.nextDouble() * 0.05)).round();
+    var seg = List<double>.filled(len, 0.0);
+    final kind = rng.nextInt(4);
+
+    if (kind == 0 && last.isNotEmpty) {
+      seg = List<double>.from(last); // 卡顿：重复上一段
+    } else if (kind == 1) {
+      var hold = 0.0; // 噪声碎片，保持几个采样让声音更粗糙
+      for (var i = 0; i < len; i++) {
+        if (i % 3 == 0) hold = (rng.nextDouble() * 2 - 1) * 0.7;
+        seg[i] = hold;
+      }
+    } else {
+      final freq = kind == 2 ? 150 + rng.nextDouble() * 900 : 80 + rng.nextDouble() * 120;
+      for (var i = 0; i < len; i++) {
+        seg[i] = (sin(2 * pi * freq * i / sr) >= 0 ? 0.5 : -0.5);
+      }
+    }
+    out.addAll(seg);
+    last = seg;
+  }
+
+  // 掉电下滑音：锯齿波从 500Hz 滑到 60Hz
+  final sweepN = (sr * 0.25).round();
+  var phase = 0.0;
+  for (var i = 0; i < sweepN; i++) {
+    final k = i / sweepN;
+    final freq = 500 - 440 * k;
+    phase += freq / sr;
+    final saw = 2 * (phase - phase.floorToDouble()) - 1;
+    out.add(saw * 0.55 * (1 - k));
+  }
+
+  final pcm = <int>[];
+  for (final v in out) {
+    final crushed = (v * 4).round() / 4; // 降低位深，做出“数码损坏”的感觉
+    pcm.add(_toPcm(crushed * volume));
+  }
+  return _pcmToWav(pcm);
+}
+
+/// 本次运行期间缓存生成好的背景音乐，进出答题页不用重新生成
+Uint8List? _bgmCache;
+
+/// 随机生成一段轻柔的氛围音乐（约 1 分钟，可循环）：
+/// 随机选调、选和弦走向和速度；底层是缓慢起落的和弦铺底，
+/// 上面是像音乐盒一样的琶音和偶尔出现的五声音阶旋律，最后加一点混响。
+/// 需要在 compute 里调用，参数是随机种子。
+Uint8List generateAmbientMusicWav(int seed) {
+  const sr = 22050;
+  final rng = Random(seed);
+
+  final root = 48 + rng.nextInt(12); // 随机主音，MIDI 48~59
+  final beat = [0.6, 0.75, 0.9][rng.nextInt(3)];
+  final chordLen = beat * 8;
+  const chordCount = 12;
+  const tail = 2.5; // 结尾留给混响的余音
+  final n = (sr * (chordLen * chordCount + tail)).round();
+  final dry = Float32List(n);
+
+  double hz(int midi) => 440.0 * pow(2.0, (midi - 69) / 12.0).toDouble();
+
+  // 带衰减的“音乐盒 / 钢琴”音
+  void addNote(double startSec, double freq, double dur, double vol,
+      {double decay = 0.8, double attack = 0.006}) {
+    final start = (startSec * sr).round();
+    final count = (dur * sr).round();
+    for (var i = 0; i < count; i++) {
+      final idx = start + i;
+      if (idx >= n) break;
+      final t = i / sr;
+      final env = min(1.0, t / attack) * exp(-t / decay) * min(1.0, (dur - t) / 0.05);
+      final v = sin(2 * pi * freq * t) +
+          0.3 * sin(2 * pi * freq * 2 * t) +
+          0.1 * sin(2 * pi * freq * 3 * t);
+      dry[idx] += v * env * vol;
+    }
+  }
+
+  // 缓慢淡入淡出的铺底音，带一点点失谐，更温暖
+  void addPad(double startSec, double freq, double dur, double vol) {
+    final start = (startSec * sr).round();
+    final count = (dur * sr).round();
+    for (var i = 0; i < count; i++) {
+      final idx = start + i;
+      if (idx >= n) break;
+      final t = i / sr;
+      final env = min(1.0, t / 1.6) * min(1.0, (dur - t) / 1.6);
+      final v = sin(2 * pi * freq * t) +
+          0.5 * sin(2 * pi * freq * 1.004 * t) +
+          0.25 * sin(2 * pi * freq * 2 * t);
+      dry[idx] += v * env * vol;
+    }
+  }
+
+  // 几种常见的温柔和弦走向（相对主音的半音数）
+  final progressions = <List<int>>[
+    [0, 9, 5, 7],
+    [0, 5, 9, 7],
+    [0, 7, 9, 5],
+    [5, 7, 0, 9],
+    [9, 5, 0, 7],
+    [0, 4, 9, 5],
+  ];
+  final prog = progressions[rng.nextInt(progressions.length)];
+  const minorOffsets = <int>{9, 4, 2};
+  const pent = [0, 2, 4, 7, 9]; // 大调五声音阶，怎么组合都不难听
+
+  for (var c = 0; c < chordCount; c++) {
+    final offset = prog[c % prog.length];
+    final minor = minorOffsets.contains(offset);
+    final base = root + offset;
+    final tones = minor ? const [0, 3, 7, 10] : const [0, 4, 7, 11];
+    final t0 = c * chordLen;
+
+    addPad(t0, hz(base - 12), chordLen + 1.6, 0.09);
+    for (var k = 0; k < 3; k++) {
+      addPad(t0, hz(base + tones[k]), chordLen + 1.6, 0.045);
+    }
+
+    for (var step = 0; step < 8; step++) {
+      final ts = t0 + step * beat;
+
+      if (rng.nextDouble() < 0.6) {
+        var midi = base + 12 + tones[rng.nextInt(tones.length)];
+        if (rng.nextDouble() < 0.35) midi += 12;
+        if (midi > 84) midi -= 12;
+        addNote(ts, hz(midi), 2.4, 0.06 + rng.nextDouble() * 0.04);
+      }
+
+      if (step.isEven && rng.nextDouble() < 0.3) {
+        var m = root + 12 + pent[rng.nextInt(pent.length)] + 12 * rng.nextInt(2);
+        if (m > 84) m -= 12;
+        addNote(ts, hz(m), 3.0, 0.055, decay: 1.6, attack: 0.02);
+      }
+    }
+  }
+
+  // 简单混响：四路梳状滤波
+  final wet = Float32List(n);
+  const delays = [1117, 1327, 1559, 1753];
+  const gains = [0.84, 0.83, 0.82, 0.81];
+  for (var d = 0; d < delays.length; d++) {
+    final delay = delays[d];
+    final g = gains[d];
+    final y = Float32List(n);
+    for (var i = 0; i < n; i++) {
+      final fb = i >= delay ? y[i - delay] : 0.0;
+      y[i] = dry[i] + g * fb;
+      wet[i] += y[i] * 0.25;
+    }
+  }
+
+  // 混合、低通（更柔和）、归一化、首尾淡入淡出
+  final mix = Float32List(n);
+  var lp = 0.0;
+  var peak = 0.0;
+  for (var i = 0; i < n; i++) {
+    final x = dry[i] * 0.55 + wet[i] * 0.08;
+    lp += 0.45 * (x - lp);
+    mix[i] = lp;
+    peak = max(peak, lp.abs());
+  }
+
+  final scale = peak > 0 ? 0.9 / peak : 1.0;
+  final fadeIn = sr * 1;
+  final fadeOut = sr * 2;
+  final pcm = Int16List(n);
+  for (var i = 0; i < n; i++) {
+    var gain = scale;
+    if (i < fadeIn) gain *= i / fadeIn;
+    final rem = n - i;
+    if (rem < fadeOut) gain *= rem / fadeOut;
+    pcm[i] = _toPcm(mix[i] * gain);
+  }
+  return _pcmToWav(pcm);
 }
 
 // ============================== 数据模型 ==============================
@@ -685,7 +957,7 @@ class QuizPage extends StatefulWidget {
   State<QuizPage> createState() => _QuizPageState();
 }
 
-class _QuizPageState extends State<QuizPage> {
+class _QuizPageState extends State<QuizPage> with WidgetsBindingObserver {
   late List<WordEntry> queue;
   int index = 0;
   late WordEntry current;
@@ -705,14 +977,83 @@ class _QuizPageState extends State<QuizPage> {
   final FlutterTts _tts = FlutterTts();
   final AudioPlayer _player = AudioPlayer();
   final AudioPlayer _sfxPlayer = AudioPlayer();
+  final AudioPlayer _bgm = AudioPlayer();
+  bool musicOn = true;
+  bool _musicLoading = false;
+  Timer? _duckTimer;
 
-  // 答对：C5 → E5 → G5 上扬；答错：两声低沉的“嘟”
-  late final Uint8List _okWav =
-      buildToneWav([[523.25, 0.12], [659.25, 0.12], [783.99, 0.22]]);
-  late final Uint8List _badWav =
-      buildToneWav([[220.0, 0.18], [164.81, 0.30]], rough: true, volume: 0.45);
+  Future<void> _initMusic() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      musicOn = prefs.getBool('bgm_on') ?? true;
+    } catch (_) {}
+    if (mounted) setState(() {});
+    if (musicOn) await _startMusic();
+  }
+
+  Future<void> _startMusic() async {
+    if (_musicLoading) return;
+    _musicLoading = true;
+    try {
+      // 生成放到后台线程，不卡界面；每次打开 App 种子不同，所以曲子也不同
+      _bgmCache ??= await compute(
+        generateAmbientMusicWav,
+        DateTime.now().microsecondsSinceEpoch & 0x7fffffff,
+      );
+      if (!mounted || !musicOn) return;
+      await _bgm.setReleaseMode(ReleaseMode.loop);
+      await _bgm.setVolume(bgmVolume);
+      await _bgm.play(BytesSource(_bgmCache!));
+    } catch (e) {
+      debugPrint('背景音乐播放失败：$e');
+    } finally {
+      _musicLoading = false;
+    }
+  }
+
+  Future<void> _toggleMusic() async {
+    setState(() => musicOn = !musicOn);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('bgm_on', musicOn);
+    } catch (_) {}
+    if (musicOn) {
+      await _startMusic();
+    } else {
+      await _bgm.stop();
+    }
+  }
+
+  /// 读单词、播音效时把背景音乐压低一会儿，免得盖住发音
+  void _duckBgm() {
+    if (!musicOn) return;
+    _bgm.setVolume(bgmDuckVolume);
+    _duckTimer?.cancel();
+    _duckTimer = Timer(const Duration(milliseconds: 2800), () {
+      if (mounted && musicOn) _bgm.setVolume(bgmVolume);
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused) {
+      _bgm.pause();
+    } else if (state == AppLifecycleState.resumed) {
+      if (musicOn && _bgm.state == PlayerState.paused) _bgm.resume();
+    }
+  }
+
+  // 'fun'：答对掌声、答错故障音；'simple'：答对上扬“叮咚”、答错低沉“嘟”
+  late final Uint8List _okWav = sfxStyle == 'fun'
+      ? buildApplauseWav()
+      : buildToneWav([[523.25, 0.12], [659.25, 0.12], [783.99, 0.22]]);
+  late final Uint8List _badWav = sfxStyle == 'fun'
+      ? buildGlitchWav()
+      : buildToneWav([[220.0, 0.18], [164.81, 0.30]],
+          rough: true, volume: 0.45);
 
   Future<void> _playSfx(bool ok) async {
+    _duckBgm();
     try {
       await _sfxPlayer.stop();
       await _sfxPlayer.play(BytesSource(ok ? _okWav : _badWav));
@@ -736,8 +1077,10 @@ class _QuizPageState extends State<QuizPage> {
   void initState() {
     super.initState();
     queue = [...widget.words]..shuffle();
+    WidgetsBinding.instance.addObserver(this);
     _initTts();
     _prepare();
+    _initMusic();
   }
 
   void _disposeInputs() {
@@ -950,7 +1293,7 @@ class _QuizPageState extends State<QuizPage> {
     if (soundEffects) _playSfx(correct);
     if (autoSpeakOnSubmit) {
       final idx = index;
-      Future.delayed(Duration(milliseconds: soundEffects ? 550 : 0), () {
+      Future.delayed(Duration(milliseconds: soundEffects ? sfxGapMs : 0), () {
         if (mounted && index == idx) _speak();
       });
     }
@@ -1017,6 +1360,7 @@ class _QuizPageState extends State<QuizPage> {
 
   Future<void> _speak() async {
     final word = current.word;
+    _duckBgm();
     try {
       await _tts.stop();
       await _player.stop();
@@ -1024,6 +1368,7 @@ class _QuizPageState extends State<QuizPage> {
       final file = await _wordAudioFile(word);
       if (!mounted || word != current.word) return;
 
+      _duckBgm();
       if (file != null) {
         await _player.play(DeviceFileSource(file.path));
         return;
@@ -1143,6 +1488,9 @@ class _QuizPageState extends State<QuizPage> {
     _tts.stop();
     _player.dispose();
     _sfxPlayer.dispose();
+    WidgetsBinding.instance.removeObserver(this);
+    _duckTimer?.cancel();
+    _bgm.dispose();
     super.dispose();
   }
 
@@ -1162,6 +1510,11 @@ class _QuizPageState extends State<QuizPage> {
       appBar: AppBar(
         title: Text('单词练习  ${index + 1}/${queue.length}'),
         actions: [
+          IconButton(
+            onPressed: _toggleMusic,
+            icon: Icon(musicOn ? Icons.music_note : Icons.music_off_outlined),
+            tooltip: musicOn ? '关闭背景音乐' : '开启背景音乐',
+          ),
           IconButton(
             onPressed: _speak,
             icon: const Icon(Icons.volume_up_outlined),
